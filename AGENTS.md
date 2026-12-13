@@ -87,8 +87,7 @@ choice; **default toward auditability**.
 via `pip`, so local and CI use the same dependency set.
 
 ```bash
-uv sync --extra test --extra dev      # local
-pip install -e ".[test,dev]"          # mirrors CI
+uv sync --extra test --extra dev
 .venv/bin/pytest tests/ -v
 .venv/bin/ruff check .
 .venv/bin/ruff format .
