@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-cli-mcp-slim"
-version = "0.1.3"
-description = "A thin, auditable MCP server wrapping the Codex CLI (codex exec). Same tools as the deprecated `codex mcp-server`; forward-compatible with future CLI flags via extra_args passthrough."
+version = "0.2.0"
+description = "A thin, auditable MCP server wrapping the Codex CLI (codex exec). Same tools as the deprecated `codex mcp-server`; forward-compatible with future CLI flags, which the server passes through from its own command line."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

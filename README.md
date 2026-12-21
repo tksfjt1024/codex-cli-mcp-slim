@@ -31,12 +31,18 @@ tries to be **easy to audit**.
 - **Single file** — the whole server is `src/codex_cli_mcp_slim/server.py`,
   readable end-to-end in one sitting
 - **One third-party dependency** (`mcp`) — minimal supply-chain surface
-- **Faithful CLI mapping** — every typed parameter mirrors a real `codex exec`
-  flag by name, so it is obvious which flags an invocation actually sets
+- **A small tool surface** — the tool definitions go to the client's model with
+  every request, so they are written for that model, and by default offer only what
+  it decides call by call. What `codex` may do (its sandbox, configuration,
+  profile, environment, raw flags) is set by whoever starts the server, and can be offered per call with
+  [`CODEX_CLI_MCP_SLIM_PARAMETERS`](#choosing-the-parameters-the-tools-offer)
+- **Parameters named after flags** — each parameter is named after the
+  `codex exec` flag it sets, so the logged argv reads straight from the call
 - **Prompt over stdin** — the prompt never appears in the process list and is
   not bounded by the argv size limit
-- **Forward-compatible** — any new or uncommon `codex exec` flag is reachable via
-  `extra_args` without touching this server
+- **Forward-compatible** — any new or uncommon `codex exec` flag is reachable from
+  the server's command line, or per call via `extra_args` when it is offered,
+  without touching this server
 - **Configurable binary path** — `$CODEX_CMD` lets you swap or wrap the `codex`
   binary
 - **Transparent** — every invocation logs the exact argv to stderr
@@ -135,10 +141,12 @@ After:
 
 Parameter names differ from the old server where `codex exec` names the flag
 differently: `cwd` is now `cd` (the `-C/--cd` flag), and `codex-reply` takes
-`thread_id` instead of `threadId`. The result's `structuredContent` field keeps
-the shape the old server returned, `{"threadId": ..., "content": ...}`. It
-gains an `ignoredParameters` key only when the server's own flags overrode a
-per-call parameter (see [Server-level flags](#server-level-flags)).
+`thread_id` instead of `threadId`. The old server let the caller choose the
+sandbox; here `sandbox` is not offered unless you enable it (see
+[Choosing the parameters the tools offer](#choosing-the-parameters-the-tools-offer)),
+and otherwise comes from `config.toml` or the server's own `--sandbox`. The
+result's `structuredContent` field keeps the shape the old server returned,
+`{"threadId": ..., "content": ...}`.
 
 ### Other MCP clients
 
@@ -175,24 +183,72 @@ in reasoning effort look like this:
 A call to `codex-high` runs
 `codex exec -c model_reasoning_effort=high [per-call flags] --json -`. Per-call
 flags come after the server-level ones. `-c` and `--add-dir` may repeat. For
-`-c` the last one wins, so a per-call `config` entry overrides a server-level
-`-c`.
+`-c` the last one wins, so a per-call `reasoning_effort` (or `config` entry, when
+offered) overrides a server-level `-c`: the server-level effort is the default, and
+the calling model can raise or lower it per call.
 
 The other typed flags (`-C`, `-m`, `--sandbox`, `-p`, `--ephemeral`,
 `--skip-git-repo-check`) may appear only once: `codex` exits with "cannot be used
 multiple times" on a second one. When the server's command line already sets one
-of them, in any spelling (for example `-C DIR`, `-CDIR`, `--cd=DIR`), the
-server-level value wins. A token that is another flag's value (the `-m` in
-`-c -m`) or that comes after `--` does not count as setting a flag. The `codex`
-tool leaves the matching per-call parameter (`cd`, `model`, `sandbox`,
-`profile`, `ephemeral`, `skip_git_repo_check`) out of the command and names it
-in the result together with the server-level value used instead: in the text
-after the `[codex]` line (`cd="/other"; this server runs with -C /srv`) and in
-`structuredContent.ignoredParameters`. Its schema tells the caller which
-parameters the server already sets, and to what. `codex-reply` keeps such
-parameters, because after `resume` they are the subcommand's own flags and
-`codex` accepts them there. `extra_args` is passed through unchecked, so a flag
-repeated through it still fails with `codex`'s own error.
+of them, in any spelling (for example `-C DIR`, `-CDIR`, `--cd=DIR`), neither tool
+offers the matching parameter (`cd`, `model`, `sandbox`, `profile`, `ephemeral`,
+`skip_git_repo_check`): it is left out of the tool definitions, and a call that
+passes it anyway is refused with the flag that fixes it
+(``[ERROR] input validation: `cd` is fixed by this server's command line (-C /srv)``).
+A token that is another flag's value (the `-m` in `-c -m`) or that comes after `--`
+does not count as setting a flag. `extra_args` is passed through unchecked, so a
+flag repeated through it still fails with `codex`'s own error.
+
+## Choosing the parameters the tools offer
+
+MCP clients send the tool definitions to their model with every request, and a
+model uses the parameters it is offered. By default the tools offer what a calling
+model decides call by call:
+
+| Tool          | Offered by default                                                   |
+| ------------- | -------------------------------------------------------------------- |
+| `codex`       | `prompt`, `cd`, `add_dir`, `model`, `reasoning_effort`, `timeout_seconds` |
+| `codex-reply` | `thread_id`, `prompt`, `model`, `reasoning_effort`, `timeout_seconds`     |
+
+The rest (`config`, `sandbox`, `profile`, `ephemeral`, `skip_git_repo_check`,
+`extra_args`, `env`) decide what `codex` may do and how it runs. `config` belongs
+there with `sandbox`: it sets any configuration key, including the sandbox mode and
+the MCP servers `codex` starts outside its sandbox, so it can undo a `--sandbox`
+fixed on the server's command line. `reasoning_effort` is the one key a caller
+decides per call, and has a parameter of its own. Put them on the server's command
+line instead (see [Server-level flags](#server-level-flags)), or set
+`CODEX_CLI_MCP_SLIM_PARAMETERS` to the comma-separated list of optional parameters
+the tools should offer. The list replaces the default set, so it can both narrow and
+widen it; the required parameters (`prompt`, and `thread_id` on `codex-reply`) are
+always offered, and a parameter a tool does not take (such as `cd` on `codex-reply`)
+stays off that tool. A server whose model should only ask questions in a fixed
+directory:
+
+```json
+{
+  "mcpServers": {
+    "codex": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["codex-cli-mcp-slim", "-C", "/srv/scratch", "--sandbox", "read-only"],
+      "env": { "CODEX_CLI_MCP_SLIM_PARAMETERS": "model,reasoning_effort" }
+    }
+  }
+}
+```
+
+Fixing `-C` fixes the working directory, but `add_dir` still makes other
+directories writable, which is why the example above leaves it out.
+
+A server whose model chooses the sandbox:
+`"CODEX_CLI_MCP_SLIM_PARAMETERS": "cd,add_dir,model,reasoning_effort,timeout_seconds,sandbox"`.
+
+A call that passes a parameter the tool does not offer is refused, not run without
+it: ``[ERROR] input validation: `sandbox` is not offered by this server
+($CODEX_CLI_MCP_SLIM_PARAMETERS can enable it)``. A name in the variable that no tool
+takes makes the server exit at startup. An unset or empty variable means the default
+set; to offer only the required parameters, set it to `prompt`. The server logs what
+each tool offers to stderr at startup.
 
 ## Tool: `codex`
 
@@ -207,9 +263,7 @@ The tool returns that final message followed by one metadata line:
 ```
 
 `thread_id` and `status` are always present; the token fields appear when the
-run reported them. A per-call parameter that a server-level flag overrode is
-named after this line, with the value used instead (see
-[Server-level flags](#server-level-flags)).
+run reported them.
 `isError` is the flag on an MCP tool result that tells the
 client a call failed. This server sets it when `codex` exited non-zero, when the
 subprocess timed out, and when the turn itself failed. The last case matters
@@ -231,20 +285,27 @@ argv: ['codex', 'exec', '--json', '-']
 
 Pass the `thread_id` to `codex-reply` to continue the same session.
 
-| Parameter             | Type     | Description                                                                                          |
-| --------------------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| `prompt` (required)   | string   | Prompt sent verbatim to `codex` on stdin                                                             |
-| `cd`                  | string   | Pass `-C <DIR>`: the working directory; defaults to the server's own                                 |
-| `model`               | string   | Pass `-m <MODEL>`                                                                                    |
-| `config`              | string[] | `key=value` overrides; each maps to one `-c` (repeatable, last wins)                                |
-| `sandbox`             | string   | Pass `--sandbox`: `read-only`, `workspace-write` or `danger-full-access`. See note below             |
-| `add_dir`             | string[] | Extra writable directories; each maps to one `--add-dir` (repeatable, not comma-joined)              |
-| `profile`             | string   | Pass `-p <PROFILE>`                                                                                  |
-| `ephemeral`           | bool     | Pass `--ephemeral` (do not write the session transcript codex keeps under `$CODEX_HOME/sessions`)   |
-| `skip_git_repo_check` | bool     | Pass `--skip-git-repo-check` (allow a working directory outside a git repository)                    |
-| `extra_args`          | string[] | Raw CLI flags appended verbatim. Do not pass `--json` or a prompt; the server adds both              |
-| `env`                 | object   | Extra environment variables for the `codex` subprocess                                               |
-| `timeout_seconds`     | int      | Hard wall-clock timeout for the subprocess, 30 to 3600 (default 1800)                                |
+| Parameter             | Type     | Default | What it does                                                                                       |
+| --------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------- |
+| `prompt` (required)   | string   | offered | Prompt sent verbatim to `codex` on stdin                                                           |
+| `cd`                  | string   | offered | Pass `-C <DIR>`: the working directory; defaults to the server's own                               |
+| `add_dir`             | string[] | offered | Extra writable directories; each maps to one `--add-dir` (repeatable, not comma-joined)            |
+| `model`               | string   | offered | Pass `-m <MODEL>`                                                                                  |
+| `reasoning_effort`    | string   | offered | Pass `-c model_reasoning_effort=<VALUE>` after any other `-c`; a lowercase word such as `high`     |
+| `timeout_seconds`     | int      | offered | Hard wall-clock timeout for the subprocess, 30 to 3600 (default 1800)                              |
+| `config`              | string[] | off     | `key=value` overrides; each maps to one `-c` (repeatable, last wins). Sets any key: see above     |
+| `sandbox`             | string   | off     | Pass `--sandbox`: `read-only`, `workspace-write` or `danger-full-access`. See note below           |
+| `profile`             | string   | off     | Pass `-p <PROFILE>`                                                                                |
+| `ephemeral`           | bool     | off     | Pass `--ephemeral` (do not write the session transcript codex keeps under `$CODEX_HOME/sessions`) |
+| `skip_git_repo_check` | bool     | off     | Pass `--skip-git-repo-check` (allow a working directory outside a git repository)                  |
+| `extra_args`          | string[] | off     | Raw CLI flags appended verbatim. Do not pass `--json` or a prompt; the server adds both            |
+| `env`                 | object   | off     | Extra environment variables for the `codex` subprocess                                             |
+
+"Default" says whether the tool offers the parameter when
+`CODEX_CLI_MCP_SLIM_PARAMETERS` is unset (see
+[Choosing the parameters the tools offer](#choosing-the-parameters-the-tools-offer)).
+The descriptions the client's model reads are written in its terms ("Directory Codex
+works in"), not in terms of the flags; this table is the mapping.
 
 Unknown parameters are refused rather than ignored, so a call that still uses
 the old server's `cwd` gets an error naming `cd` instead of running in the
@@ -252,16 +313,18 @@ wrong directory.
 
 ### Security note: `sandbox`
 
+`sandbox` is not offered unless `CODEX_CLI_MCP_SLIM_PARAMETERS` names it: it reaches
+`danger-full-access`, and a model offered a way to widen what it may do uses it.
 `codex exec` reads its sandbox mode from its own configuration file
-(`~/.codex/config.toml` by default) unless `--sandbox` is given.
+(`~/.codex/config.toml` by default) unless `--sandbox` is given, on the server's
+command line or, when offered, per call.
 `danger-full-access` removes the filesystem and network sandbox entirely;
 `workspace-write` makes the working directory (and any `add_dir`) writable.
 `--sandbox` overrides only the mode; whether `workspace-write` gets network
 access still follows the `[sandbox_workspace_write]` section of `config.toml`.
-The parameter mirrors the flag so that whichever mode a call runs
-under is visible in the arguments and in the logged argv. This server does not
-pass `--dangerously-bypass-approvals-and-sandbox`; reach it via `extra_args` if
-you really mean it.
+The mode a call runs under is visible in the logged argv. This server does not
+pass `--dangerously-bypass-approvals-and-sandbox`; put it on the server's command
+line if you really mean it.
 
 ## Tool: `codex-reply`
 
@@ -272,17 +335,18 @@ here. The working directory and sandbox of a reply come from the current
 configuration, that is, the server-level flags and `config.toml`, not from the
 original session.
 
-| Parameter               | Type     | Description                                                       |
-| ----------------------- | -------- | ----------------------------------------------------------------- |
-| `thread_id` (required)  | string   | The `thread_id` from a previous result's `[codex]` line           |
-| `prompt` (required)     | string   | Follow-up prompt, sent on stdin                                   |
-| `model`                 | string   | Pass `-m <MODEL>`                                                 |
-| `config`                | string[] | `key=value` overrides; each maps to one `-c`                      |
-| `ephemeral`             | bool     | Pass `--ephemeral`                                                |
-| `skip_git_repo_check`   | bool     | Pass `--skip-git-repo-check`                                      |
-| `extra_args`            | string[] | Raw CLI flags appended verbatim                                   |
-| `env`                   | object   | Extra environment variables for the `codex` subprocess            |
-| `timeout_seconds`       | int      | Hard wall-clock timeout for the subprocess, 30 to 3600 (default 1800) |
+| Parameter               | Type     | Default | What it does                                                          |
+| ----------------------- | -------- | ------- | --------------------------------------------------------------------- |
+| `thread_id` (required)  | string   | offered | The `thread_id` from a previous result's `[codex]` line               |
+| `prompt` (required)     | string   | offered | Follow-up prompt, sent on stdin                                       |
+| `model`                 | string   | offered | Pass `-m <MODEL>`                                                     |
+| `reasoning_effort`      | string   | offered | Pass `-c model_reasoning_effort=<VALUE>` after any other `-c`         |
+| `timeout_seconds`       | int      | offered | Hard wall-clock timeout for the subprocess, 30 to 3600 (default 1800) |
+| `config`                | string[] | off     | `key=value` overrides; each maps to one `-c`                          |
+| `ephemeral`             | bool     | off     | Pass `--ephemeral`                                                    |
+| `skip_git_repo_check`   | bool     | off     | Pass `--skip-git-repo-check`                                          |
+| `extra_args`            | string[] | off     | Raw CLI flags appended verbatim                                       |
+| `env`                   | object   | off     | Extra environment variables for the `codex` subprocess                |
 
 ## Timeout configuration
 
@@ -321,7 +385,24 @@ call and its result are unaffected.
 ## Forward-compatibility example
 
 If a future `codex exec` release adds a new flag (say `--super-mode`), use it
-immediately without updating this server:
+immediately without updating this server, by putting it on the server's command
+line:
+
+```json
+{
+  "mcpServers": {
+    "codex": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["codex-cli-mcp-slim", "--super-mode"]
+    }
+  }
+}
+```
+
+To let the calling model choose such flags per call, offer `extra_args` (it can
+also undo anything else you configured, so offer it only to a model you would
+hand your shell):
 
 ```jsonc
 {
@@ -369,7 +450,7 @@ Read this before turning it on:
   `readOnlyHint: true` as "the tool does not modify its environment". `codex` is an
   agentic assistant: under `workspace-write` or `danger-full-access` it edits files and
   runs commands. The sandbox mode comes from the server's own `--sandbox`, the call's
-  `sandbox` parameter or `config.toml`, and `codex exec` runs read-only when none of
+  `sandbox` parameter (when offered) or `config.toml`, and `codex exec` runs read-only when none of
   them sets it. Claude Code's documentation also describes the hint as "the tool changes
   nothing"; this setting is for the concurrency, not because the tool is read-only.
   Concurrent `codex` calls that write to the same working directory can interfere with
@@ -391,6 +472,7 @@ Read this before turning it on:
 | `CODEX_CLI_MCP_SLIM_TIMEOUT`         | `1800`  | Default subprocess timeout in seconds                            |
 | `CODEX_CLI_MCP_SLIM_LOG_LEVEL`       | `INFO`  | Logging level for stderr diagnostics                             |
 | `CODEX_CLI_MCP_SLIM_READ_ONLY_HINT`  | off     | `1` or `true` lists the tools with `readOnlyHint: true` (above)  |
+| `CODEX_CLI_MCP_SLIM_PARAMETERS`      | (see above) | The optional parameters the tools offer, comma-separated ([above](#choosing-the-parameters-the-tools-offer)) |
 
 `codex` itself reads its configuration file and credentials from `$CODEX_HOME`
 (`~/.codex` by default), so an MCP-client entry can point a server at a

@@ -94,7 +94,8 @@ async def test_reply_rejects_flags_resume_does_not_take():
     assert "unknown parameter `cd`" in _text(result)
 
 
-async def test_string_true_does_not_enable_ephemeral():
+async def test_string_true_does_not_enable_ephemeral(monkeypatch):
+    monkeypatch.setenv("CODEX_CLI_MCP_SLIM_PARAMETERS", "ephemeral")
     # bool("false") is True; a client typo must not silently flip a flag.
     result = await codex({"prompt": "p", "ephemeral": "true"})
     assert result.is_error is True
@@ -108,19 +109,30 @@ async def test_string_add_dir_is_rejected():
     assert "`add_dir` must be an array of strings" in _text(result)
 
 
-async def test_config_entries_must_be_key_value():
+async def test_config_entries_must_be_key_value(monkeypatch):
+    monkeypatch.setenv("CODEX_CLI_MCP_SLIM_PARAMETERS", "config")
     result = await codex({"prompt": "p", "config": ["model_reasoning_effort"]})
     assert result.is_error is True
     assert "key=value" in _text(result)
 
 
-async def test_sandbox_must_be_a_known_mode():
+async def test_reasoning_effort_must_be_a_bare_word():
+    # It becomes `-c model_reasoning_effort=<value>`, parsed as TOML.
+    for value in ("high\nsandbox_mode=1", '"high"', "High", ""):
+        result = await codex({"prompt": "p", "reasoning_effort": value})
+        assert result.is_error is True
+        assert "`reasoning_effort` must be a lowercase word" in _text(result)
+
+
+async def test_sandbox_must_be_a_known_mode(monkeypatch):
+    monkeypatch.setenv("CODEX_CLI_MCP_SLIM_PARAMETERS", "sandbox")
     result = await codex({"prompt": "p", "sandbox": "yolo"})
     assert result.is_error is True
     assert "`sandbox` must be one of" in _text(result)
 
 
-async def test_env_must_map_strings_to_strings():
+async def test_env_must_map_strings_to_strings(monkeypatch):
+    monkeypatch.setenv("CODEX_CLI_MCP_SLIM_PARAMETERS", "env")
     result = await codex({"prompt": "p", "env": {"A": 1}})
     assert result.is_error is True
     assert "`env` must be an object" in _text(result)

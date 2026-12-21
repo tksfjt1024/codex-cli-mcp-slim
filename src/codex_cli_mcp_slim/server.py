@@ -6,8 +6,13 @@ Design goals:
   * Same tool names: the two tools are `codex` and `codex-reply`, the names the
     deprecated `codex mcp-server` exposed, so an MCP client configured for that
     server keeps its server and tool names after swapping the launch command.
-  * Forward-compatible: any `codex exec` flag is reachable via `extra_args`
-    without server changes; the binary itself can be swapped via $CODEX_CMD.
+  * Written for the calling model: the tools offer the parameters a model decides call by
+    call, described in its terms. Whoever starts the server decides the rest, on the
+    server's command line, and chooses what the tools offer with
+    $CODEX_CLI_MCP_SLIM_PARAMETERS.
+  * Forward-compatible: any `codex exec` flag is reachable from the server's command line
+    (or per call via `extra_args`, when it is offered) without server changes; the binary
+    itself can be swapped via $CODEX_CMD.
   * Safe: subprocess uses argv-list form (no shell), the prompt travels over
     stdin rather than argv, hard timeout, explicit env merge. Each invocation
     logs the exact argv to stderr.
@@ -20,12 +25,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shlex
 import signal
 import sys
 from collections.abc import Awaitable, Callable
 from importlib.metadata import version as _pkg_version
-from typing import Any, NamedTuple
+from typing import Any
 
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -69,10 +75,9 @@ _PKG_NAME = "codex-cli-mcp-slim"
 SERVER_ARGS: list[str] = []
 
 # Per-call parameters whose flag codex accepts only once, with every spelling of that flag.
-# A second occurrence makes `codex exec` exit 2 with "cannot be used multiple times", so when
-# the server's own command line already carries one of these flags, the per-call parameter
-# is left out of argv and the server-level value is used: whoever started the server fixed
-# that configuration on purpose.
+# A second occurrence makes `codex exec` exit 2 with "cannot be used multiple times", and
+# whoever started the server fixed that configuration on purpose, so when the server's own
+# command line already carries one of these flags, neither tool offers the parameter.
 _SINGLE_USE_FLAGS: dict[str, tuple[str, ...]] = {
     "cd": ("-C", "--cd"),
     "model": ("-m", "--model"),
@@ -95,22 +100,17 @@ _VALUE_FLAGS = frozenset(
 )
 
 
-class _ServerSetting(NamedTuple):
-    """How the server's own command line sets one of the _SINGLE_USE_FLAGS parameters."""
-
-    value: str | bool  # the flag's value, or True for a flag without one
-    written: str  # the flag as that command line spells it, for example `-C /srv`
-
-
-def _params_set_by(server_args: list[str]) -> dict[str, _ServerSetting]:
+def _params_set_by(server_args: list[str]) -> dict[str, str]:
     """The _SINGLE_USE_FLAGS parameters whose flag already appears in `server_args`.
 
-    A flag counts in every form codex parses as that flag: `--cd DIR`, `--cd=DIR`, `-C DIR`
-    and the attached short forms `-CDIR` and `-C=DIR`. Short flags are case-sensitive, so the
-    repeatable `-c` is not mistaken for `-C`. The token after a _VALUE_FLAGS option is its
-    value (`-m` in `-c -m` is not the model flag), and nothing after `--` is a flag.
+    Each maps to the flag as `server_args` spells it (`-C /srv`), for the message that
+    refuses the parameter. A flag counts in every form codex parses as that flag: `--cd DIR`,
+    `--cd=DIR`, `-C DIR` and the attached short forms `-CDIR` and `-C=DIR`. Short flags are
+    case-sensitive, so the repeatable `-c` is not mistaken for `-C`. The token after a
+    _VALUE_FLAGS option is its value (`-m` in `-c -m` is not the model flag), and nothing
+    after `--` is a flag.
     """
-    held: dict[str, _ServerSetting] = {}
+    held: dict[str, str] = {}
     tokens = iter(server_args)
     for token in tokens:
         if token == "--":
@@ -121,24 +121,22 @@ def _params_set_by(server_args: list[str]) -> dict[str, _ServerSetting]:
                 break
             param = next((p for p, flags in _SINGLE_USE_FLAGS.items() if token in flags), None)
             if param is not None:
-                held.setdefault(param, _ServerSetting(value, shlex.join([token, value])))
+                held.setdefault(param, shlex.join([token, value]))
             continue
         for param, spellings in _SINGLE_USE_FLAGS.items():
             for flag in spellings:
-                if token == flag:
-                    held.setdefault(param, _ServerSetting(True, token))
-                elif len(flag) == 2 and token.startswith(flag):
-                    value = token[2:].removeprefix("=")
-                    held.setdefault(param, _ServerSetting(value, shlex.quote(token)))
-                elif token.startswith(flag + "="):
-                    value = token[len(flag) + 1 :]
-                    held.setdefault(param, _ServerSetting(value, shlex.quote(token)))
+                if (
+                    token == flag
+                    or (len(flag) == 2 and token.startswith(flag))
+                    or token.startswith(flag + "=")
+                ):
+                    held.setdefault(param, shlex.quote(token))
     return held
 
 
 # What SERVER_ARGS sets among the _SINGLE_USE_FLAGS parameters. _set_server_args parses it
-# once, together with SERVER_ARGS, so _build_argv, _invoke and on_list_tools read one answer.
-_SERVER_SET: dict[str, _ServerSetting] = {}
+# once, together with SERVER_ARGS, so the tool listing and the call check read one answer.
+_SERVER_SET: dict[str, str] = {}
 
 
 def _set_server_args(server_args: list[str]) -> None:
@@ -156,6 +154,7 @@ def _build_argv(
     thread_id: str | None = None,
     cd: str | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
     config: list[str] | None = None,
     sandbox: str | None = None,
     add_dir: list[str] | None = None,
@@ -165,37 +164,35 @@ def _build_argv(
     extra_args: list[str] | None = None,
     server_args: list[str] | None = None,
 ) -> list[str]:
-    if server_args is None:
-        server_args, server_set = SERVER_ARGS, _SERVER_SET
-    else:
-        server_set = _params_set_by(server_args)
-    argv: list[str] = [CODEX_CMD, "exec", *server_args]
+    # The caller is offered no parameter whose flag the server-level ones already carry
+    # (_offered_params), so a per-call flag never repeats a single-use server-level flag here.
+    argv: list[str] = [CODEX_CMD, "exec", *(SERVER_ARGS if server_args is None else server_args)]
     if thread_id:
         # `codex exec resume <id>` is a subcommand: it has to come before the per-call flags,
-        # and it accepts only a subset of them (the `codex-reply` schema advertises just that
-        # subset). Server-level flags stay in front of it on purpose: codex parses them as
-        # `exec` options there, so a server pinned to a working directory keeps that
-        # directory for replies as well.
+        # and it accepts only a subset of them (`codex-reply` takes just that subset).
+        # Server-level flags stay in front of it on purpose: codex parses them as `exec`
+        # options there, so a server pinned to a working directory keeps that directory for
+        # replies as well.
         argv += ["resume", thread_id]
-    # Per-call flags after `resume` are the subcommand's own, and codex accepts them there
-    # even when the same flag sits among the server-level ones, so only a plain `exec` call
-    # leaves out what the server already sets.
-    held = {} if thread_id else server_set
-    if cd and "cd" not in held:
+    if cd:
         argv += ["-C", cd]
-    if model and "model" not in held:
+    if model:
         argv += ["-m", model]
     for item in config or []:
         argv += ["-c", item]  # repeatable flag: one -c per key=value
-    if sandbox and "sandbox" not in held:
+    if reasoning_effort:
+        # After `config` and the server-level flags, so the parameter named for this wins:
+        # codex applies repeated -c flags in order.
+        argv += ["-c", f"model_reasoning_effort={reasoning_effort}"]
+    if sandbox:
         argv += ["--sandbox", sandbox]
     for d in add_dir or []:
         argv += ["--add-dir", d]  # repeatable flag: one --add-dir per directory
-    if profile and "profile" not in held:
+    if profile:
         argv += ["-p", profile]
-    if ephemeral and "ephemeral" not in held:
+    if ephemeral:
         argv.append("--ephemeral")
-    if skip_git_repo_check and "skip_git_repo_check" not in held:
+    if skip_git_repo_check:
         argv.append("--skip-git-repo-check")
     if extra_args:
         argv += list(extra_args)
@@ -482,155 +479,193 @@ def _format_result(result: dict[str, Any]) -> str:
 
 _SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 
-_COMMON_PROPS: dict[str, Any] = {
+# Every per-call parameter, as the tools list it. The descriptions are written for the model
+# that calls the tools: what a parameter means to it, and what happens when it is left out.
+# Which `codex exec` flag a parameter becomes is for _build_argv and the README; the caller
+# does not need it, and a client sends these definitions with every request to its model.
+_PARAMS: dict[str, dict[str, Any]] = {
     "prompt": {
         "type": "string",
         "minLength": 1,
-        "description": (
-            "Prompt sent verbatim to codex on stdin. codex runs its full agentic loop "
-            "and this server returns the final agent message."
-        ),
+        "description": "The task or question for Codex.",
+    },
+    "thread_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The thread_id on the [codex] line of an earlier result.",
+    },
+    "cd": {
+        "type": "string",
+        # _offered_params adds the directory it defaults to.
+        "description": "Directory Codex works in.",
+    },
+    "add_dir": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "More directories Codex may write to, besides the one it works in.",
     },
     "model": {
         "type": "string",
-        "description": "Pass -m <MODEL>: the model slug for this call, overriding config.toml.",
+        "description": "Model to use instead of the configured one.",
+    },
+    "reasoning_effort": {
+        "type": "string",
+        "description": (
+            "How hard Codex thinks, for example low, medium or high, instead of the "
+            "configured effort."
+        ),
     },
     "config": {
         "type": "array",
         "items": {"type": "string"},
         "description": (
-            "Configuration overrides as key=value strings, one per element. Each entry maps "
-            'to a separate codex -c flag (for example "model_reasoning_effort=high"). '
-            "Values are parsed as TOML by codex, so quote strings that are not bare words."
+            "Codex settings for this call as key=value, the value in TOML, "
+            'for example "model_reasoning_effort=high".'
         ),
+    },
+    "sandbox": {
+        "type": "string",
+        "enum": list(_SANDBOX_MODES),
+        "description": (
+            "What Codex may change: nothing (read-only), files in the directories it works in "
+            "(workspace-write), or anything (danger-full-access). Defaults to Codex's own "
+            "configuration."
+        ),
+    },
+    "profile": {
+        "type": "string",
+        "description": "A Codex configuration profile to run with.",
     },
     "ephemeral": {
         "type": "boolean",
-        "description": "Pass --ephemeral: do not persist the session's rollout file to disk.",
+        "description": "Do not save the session to disk.",
     },
     "skip_git_repo_check": {
         "type": "boolean",
-        "description": (
-            "Pass --skip-git-repo-check: allow running in a directory that is not inside "
-            "a git repository. Without it codex refuses such a working directory."
-        ),
+        "description": "Allow a working directory outside a git repository.",
     },
     "extra_args": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Raw CLI flags appended verbatim (one token per element). "
-            "Use to reach new or uncommon codex exec flags without updating this server. "
-            "Do not pass --json or a prompt: the server adds both."
-        ),
+        "description": "More `codex exec` command-line arguments, one per element.",
     },
     "env": {
         "type": "object",
         "additionalProperties": {"type": "string"},
-        "description": "Extra environment variables for the codex subprocess.",
+        "description": "More environment variables for Codex.",
     },
     "timeout_seconds": {
         "type": "integer",
         "minimum": 30,
         "maximum": 3600,
-        "description": (
-            "Hard wall-clock timeout for the codex subprocess in seconds "
-            f"(default {DEFAULT_TIMEOUT})."
-        ),
+        "description": f"Stop Codex after this many seconds (default {DEFAULT_TIMEOUT}).",
     },
 }
 
-_CODEX_PROPS: dict[str, Any] = {
-    "prompt": _COMMON_PROPS["prompt"],
-    "cd": {
-        "type": "string",
-        "description": (
-            "Pass -C <DIR>: the working directory codex runs in. Defaults to this server's "
-            "own working directory."
-        ),
-    },
-    "model": _COMMON_PROPS["model"],
-    "config": _COMMON_PROPS["config"],
-    "sandbox": {
-        "type": "string",
-        "enum": list(_SANDBOX_MODES),
-        "description": (
-            "Pass --sandbox <MODE>: read-only, workspace-write or danger-full-access. "
-            "Overrides sandbox_mode from config.toml; network access still follows the "
-            "[sandbox_workspace_write] section there."
-        ),
-    },
-    "add_dir": {
-        "type": "array",
-        "items": {"type": "string"},
-        "description": (
-            "Extra writable directories. Each entry maps to a separate codex --add-dir flag "
-            "(repeatable, not comma-joined)."
-        ),
-    },
-    "profile": {
-        "type": "string",
-        "description": "Pass -p <PROFILE>: the config.toml profile to load.",
-    },
-    "ephemeral": _COMMON_PROPS["ephemeral"],
-    "skip_git_repo_check": _COMMON_PROPS["skip_git_repo_check"],
-    "extra_args": _COMMON_PROPS["extra_args"],
-    "env": _COMMON_PROPS["env"],
-    "timeout_seconds": _COMMON_PROPS["timeout_seconds"],
-}
-
-_REPLY_PROPS: dict[str, Any] = {
-    "thread_id": {
-        "type": "string",
-        "minLength": 1,
-        "description": (
-            "The thread to continue: the thread_id from a previous result's [codex] line. "
-            "Maps to codex exec resume <THREAD_ID>."
-        ),
-    },
-    "prompt": _COMMON_PROPS["prompt"],
-    "model": _COMMON_PROPS["model"],
-    "config": _COMMON_PROPS["config"],
-    "ephemeral": _COMMON_PROPS["ephemeral"],
-    "skip_git_repo_check": _COMMON_PROPS["skip_git_repo_check"],
-    "extra_args": _COMMON_PROPS["extra_args"],
-    "env": _COMMON_PROPS["env"],
-    "timeout_seconds": _COMMON_PROPS["timeout_seconds"],
-}
-
-_CODEX_TOOL = Tool(
-    name="codex",
-    description=(
-        "Run a single non-interactive Codex session (`codex exec`) with the given prompt and "
-        "return its final message. codex is an agentic coding assistant that reads and, "
-        "depending on the sandbox, edits files inside the working directory. Forward-compatible: "
-        "unknown CLI flags can be passed via `extra_args`. The codex binary path is configurable "
-        "via $CODEX_CMD."
+# The parameters each tool takes, in the order it lists them. `codex exec resume` does not
+# take -C, --sandbox, --add-dir or -p, so `codex-reply` has no `cd`, `sandbox`, `add_dir` or
+# `profile`, and refuses them by name where codex's own error would only name the flag.
+_TOOL_PARAMS: dict[str, tuple[str, ...]] = {
+    "codex": (
+        *("prompt", "cd", "add_dir", "model", "reasoning_effort", "config", "sandbox"),
+        "profile",
+        *("ephemeral", "skip_git_repo_check", "extra_args", "env", "timeout_seconds"),
     ),
-    inputSchema={
-        "type": "object",
-        "properties": _CODEX_PROPS,
-        "required": ["prompt"],
-    },
-)
-
-_REPLY_TOOL = Tool(
-    name="codex-reply",
-    description=(
-        "Continue a previous Codex session (`codex exec resume <THREAD_ID>`) with a follow-up "
-        "prompt and return the new final message. Only the flags `codex exec resume` accepts "
-        "are exposed; the working directory and sandbox come from the current configuration "
-        "(this server's own flags and config.toml), not from the original session."
+    "codex-reply": (
+        *("thread_id", "prompt", "model", "reasoning_effort", "config"),
+        *("ephemeral", "skip_git_repo_check", "extra_args", "env", "timeout_seconds"),
     ),
-    inputSchema={
-        "type": "object",
-        "properties": _REPLY_PROPS,
-        "required": ["thread_id", "prompt"],
-    },
-)
+}
+_REQUIRED: dict[str, tuple[str, ...]] = {
+    "codex": ("prompt",),
+    "codex-reply": ("thread_id", "prompt"),
+}
+
+_DESCRIPTIONS = {
+    "codex": (
+        "Hand a task to Codex, OpenAI's coding agent, and get back its final answer. Codex "
+        "works on its own in a directory: it reads files, runs commands, and edits files if "
+        "its sandbox allows. It does not see this conversation, so put what it needs in the "
+        "prompt. The answer ends with a [codex] line whose thread_id continues the thread "
+        "through codex-reply."
+    ),
+    "codex-reply": (
+        "Send a follow-up to an earlier Codex thread and get back the new final answer. Codex "
+        "keeps the thread's earlier turns, but not the directories the first call chose: it "
+        "works in its default directory again."
+    ),
+}
+
+_PARAMS_ENV = "CODEX_CLI_MCP_SLIM_PARAMETERS"
+
+# The optional parameters the tools offer when $CODEX_CLI_MCP_SLIM_PARAMETERS is unset: what
+# the calling model decides call by call. The others decide what Codex may do and how it runs,
+# and that is for whoever starts the server: a model that is offered such a parameter uses
+# it. `sandbox` reaches danger-full-access; `config` sets any configuration key, the sandbox
+# mode and the MCP servers codex starts outside its sandbox included; `env` and `extra_args`
+# can undo any other setting. `reasoning_effort` is the one configuration key a caller
+# decides per call, so it has a parameter of its own.
+_DEFAULT_PARAMS = ("cd", "add_dir", "model", "reasoning_effort", "timeout_seconds")
+
+
+def _enabled_params() -> frozenset[str]:
+    """The optional parameters $CODEX_CLI_MCP_SLIM_PARAMETERS turns on, else _DEFAULT_PARAMS.
+
+    The value is a comma-separated list of parameter names, and replaces the default set
+    rather than adding to it, so what it says is what the tools offer. Spaces around a name
+    are ignored, and an unset or empty value means the default; to offer only the required
+    parameters, name one of them (`prompt`). A name no tool takes raises, so a typo does not
+    silently hide a parameter. _amain() calls this before serving, so the error appears at
+    startup rather than on the first tool listing.
+    """
+    names = [n.strip() for n in os.environ.get(_PARAMS_ENV, "").split(",") if n.strip()]
+    if not names:
+        return frozenset(_DEFAULT_PARAMS)
+    unknown = [n for n in names if n not in _PARAMS]
+    if unknown:
+        raise ValueError(
+            f"${_PARAMS_ENV} names parameters no tool takes: {', '.join(unknown)} "
+            f"(the parameters are {', '.join(_PARAMS)})"
+        )
+    return frozenset(names)
+
+
+def _offered_params(tool: str) -> dict[str, dict[str, Any]]:
+    """The parameters `tool` lists and accepts.
+
+    The required ones always; the optional ones when they are enabled and the server's own
+    command line does not already carry their flag. A parameter whose value would be dropped
+    or would only repeat a fixed flag is not offered at all, rather than offered and ignored.
+    """
+    enabled = _enabled_params()
+    offered = {
+        name: _PARAMS[name]
+        for name in _TOOL_PARAMS[tool]
+        if name in _REQUIRED[tool] or (name in enabled and name not in _SERVER_SET)
+    }
+    if "cd" in offered:
+        # The caller cannot see where the server runs, so "the server's working directory"
+        # would tell it nothing. `cd` is offered only when -C is not fixed, so that is
+        # where codex runs without one.
+        description = f"{offered['cd']['description']} Defaults to {os.getcwd()}."
+        offered["cd"] = {**offered["cd"], "description": description}
+    return offered
+
+
+def _tool(name: str) -> Tool:
+    return Tool(
+        name=name,
+        description=_DESCRIPTIONS[name],
+        inputSchema={
+            "type": "object",
+            "properties": _offered_params(name),
+            "required": list(_REQUIRED[name]),
+        },
+    )
+
 
 _BOOL_FIELDS = ("ephemeral", "skip_git_repo_check")
-_STR_FIELDS = ("prompt", "thread_id", "cd", "model", "sandbox", "profile")
+_STR_FIELDS = ("prompt", "thread_id", "cd", "model", "reasoning_effort", "sandbox", "profile")
 _STR_ARRAY_FIELDS = ("config", "add_dir", "extra_args")
 
 # Parameter names the deprecated `codex mcp-server` used, mapped to what this server calls
@@ -644,22 +679,28 @@ _RENAMED_FROM_MCP_SERVER = {
 }
 
 
-def _validate_args(
-    args: dict[str, Any], *, required: tuple[str, ...], allowed: dict[str, Any]
-) -> str | None:
+def _validate_args(args: dict[str, Any], *, tool: str) -> str | None:
     """Return the first schema violation, or None when the arguments are usable.
 
     The low-level Server advertises `inputSchema` and never applies it, so this walks the
     properties by hand. Checking only that the required keys are present is not enough:
-    every value here reaches argv.
+    every value here reaches argv. A parameter the tool takes but does not offer on this
+    server is refused with the reason, so the caller does not take the call for one that ran
+    with the value it passed.
     """
+    offered = _offered_params(tool)
     for key in args:
-        if key in allowed:
+        if key in offered:
             continue
+        if key in _TOOL_PARAMS[tool] and key in _SERVER_SET:
+            return f"`{key}` is fixed by this server's command line ({_SERVER_SET[key]})"
+        if key in _TOOL_PARAMS[tool]:
+            return f"`{key}` is not offered by this server (${_PARAMS_ENV} can enable it)"
         renamed = _RENAMED_FROM_MCP_SERVER.get(key)
-        if renamed in allowed:
+        if renamed in _TOOL_PARAMS[tool]:
             return f"unknown parameter `{key}`; this server calls it `{renamed}`"
         return f"unknown parameter `{key}`"
+    required = _REQUIRED[tool]
     for key in required:
         # `is None`, not `not in`: an explicit null passes a presence check but then reaches
         # argv as the string "None".
@@ -690,6 +731,11 @@ def _validate_args(
         # that no longer names the parameter the client got wrong.
         if "=" not in item:
             return f"`config` entries must be key=value strings, got {item!r}"
+    effort = args.get("reasoning_effort")
+    if effort is not None and not re.fullmatch(r"[a-z]+", effort):
+        # It becomes `-c model_reasoning_effort=<value>`, which codex parses as TOML, so only
+        # a bare word is let through: anything else could carry more than an effort level.
+        return f"`reasoning_effort` must be a lowercase word such as high, got {effort!r}"
     sandbox = args.get("sandbox")
     if sandbox is not None and sandbox not in _SANDBOX_MODES:
         return f"`sandbox` must be one of {', '.join(_SANDBOX_MODES)}, got {sandbox!r}"
@@ -716,27 +762,20 @@ def _error_result(text: str) -> CallToolResult:
 async def _invoke(
     arguments: dict[str, Any] | None,
     *,
-    reply: bool,
+    tool: str,
     report_progress: _ReportProgress | None = None,
 ) -> CallToolResult:
     """The body of both tools, taking a plain dict so callers need no SDK request object."""
     args = dict(arguments or {})
-
-    # `codex exec resume` does not take `cd`, `sandbox`, `add_dir` or `profile`; they are
-    # absent from _REPLY_PROPS, so the unknown-key check refuses them by name, where codex's
-    # own error would only name the flag.
-    invalid = _validate_args(
-        args,
-        required=("thread_id", "prompt") if reply else ("prompt",),
-        allowed=_REPLY_PROPS if reply else _CODEX_PROPS,
-    )
+    invalid = _validate_args(args, tool=tool)
     if invalid is not None:
         return _error_result(f"input validation: {invalid}")
 
     argv = _build_argv(
-        thread_id=args.get("thread_id") if reply else None,
+        thread_id=args.get("thread_id"),
         cd=args.get("cd"),
         model=args.get("model"),
+        reasoning_effort=args.get("reasoning_effort"),
         config=args.get("config"),
         sandbox=args.get("sandbox"),
         add_dir=args.get("add_dir"),
@@ -754,36 +793,13 @@ async def _invoke(
         report_progress=report_progress,
     )
     parsed = _parse_events(result.get("stdout", ""))
-    text = _format_result(result)
-    # Name what _build_argv left out, and the value used instead, so a caller does not take a
-    # run in the server's directory (say) for a run in the one it asked for.
-    held = {} if reply else _SERVER_SET
-    dropped = [param for param in _SINGLE_USE_FLAGS if param in held and args.get(param)]
     structured: dict[str, Any] | None = None
     if parsed["thread_id"]:
         # The same shape the deprecated `codex mcp-server` returned, so a client that reads
         # structuredContent.threadId keeps working.
         structured = {"threadId": parsed["thread_id"], "content": _response_text(parsed)}
-    if dropped:
-        lines = [
-            f"{p}={json.dumps(args[p], ensure_ascii=False)}; "
-            f"this server runs with {held[p].written}"
-            for p in dropped
-        ]
-        logger.warning("per-call parameters ignored: %s", " | ".join(lines))
-        text += (
-            "\n\nignored, because this server's own command line already sets the flag "
-            "and codex takes it only once:\n" + "\n".join(lines)
-        )
-        # A client that reads only structuredContent learns it here.
-        structured = {
-            **(structured or {}),
-            "ignoredParameters": [
-                {"name": p, "value": args[p], "serverValue": held[p].value} for p in dropped
-            ],
-        }
     return CallToolResult(
-        content=[TextContent(type="text", text=text)],
+        content=[TextContent(type="text", text=_format_result(result))],
         structured_content=structured,
         is_error=_run_failed(result),
     )
@@ -792,13 +808,13 @@ async def _invoke(
 async def codex(
     arguments: dict[str, Any] | None, *, report_progress: _ReportProgress | None = None
 ) -> CallToolResult:
-    return await _invoke(arguments, reply=False, report_progress=report_progress)
+    return await _invoke(arguments, tool="codex", report_progress=report_progress)
 
 
 async def codex_reply(
     arguments: dict[str, Any] | None, *, report_progress: _ReportProgress | None = None
 ) -> CallToolResult:
-    return await _invoke(arguments, reply=True, report_progress=report_progress)
+    return await _invoke(arguments, tool="codex-reply", report_progress=report_progress)
 
 
 def _read_only_hint_enabled() -> bool:
@@ -823,7 +839,7 @@ def _read_only_hint_enabled() -> bool:
 async def on_list_tools(
     ctx: ServerRequestContext, params: PaginatedRequestParams | None
 ) -> ListToolsResult:
-    tools = _listed_codex_tools()
+    tools = [_tool("codex"), _tool("codex-reply")]
     if _read_only_hint_enabled():
         # Every tool, not just `codex`: the client groups consecutive concurrency-safe calls
         # into one run, so a `codex` call next to a `codex-reply` call that lacks the hint
@@ -831,26 +847,6 @@ async def on_list_tools(
         annotations = ToolAnnotations(read_only_hint=True)
         tools = [tool.model_copy(update={"annotations": annotations}) for tool in tools]
     return ListToolsResult(tools=tools)
-
-
-def _listed_codex_tools() -> list[Tool]:
-    # The caller cannot see the server's command line, so the `codex` schema says which
-    # parameters it already fixes, rather than inviting values that _build_argv would drop.
-    if not _SERVER_SET:
-        return [_CODEX_TOOL, _REPLY_TOOL]
-    props = dict(_CODEX_PROPS)
-    for param, setting in _SERVER_SET.items():
-        props[param] = {
-            **props[param],
-            "description": (
-                f"{props[param]['description']} This server's own command line already "
-                f"sets {setting.written}, so a value passed here is ignored."
-            ),
-        }
-    codex_tool = _CODEX_TOOL.model_copy(
-        update={"input_schema": {**_CODEX_TOOL.input_schema, "properties": props}}
-    )
-    return [codex_tool, _REPLY_TOOL]
 
 
 async def on_call_tool(
@@ -893,6 +889,8 @@ async def _amain() -> None:
     )
     if SERVER_ARGS:
         logger.info("server-level codex exec flags: %s", SERVER_ARGS)
+    for name in _TOOL_PARAMS:
+        logger.info("%s offers: %s", name, ", ".join(_offered_params(name)))
     if _read_only_hint_enabled():
         logger.info("declaring readOnlyHint=true on every tool (%s)", _READ_ONLY_HINT_ENV)
     async with stdio_server() as (read, write):
@@ -904,6 +902,7 @@ usage: codex-cli-mcp-slim [CODEX_EXEC_FLAGS...]
 
 Start the MCP server on stdio. Every argument is placed right after `codex exec`
 on every tool call (for example: -c model_reasoning_effort=high -C /srv/scratch).
+$CODEX_CLI_MCP_SLIM_PARAMETERS chooses the parameters the tools offer (see the README).
 """
 
 

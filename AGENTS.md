@@ -15,7 +15,9 @@ deprecated `codex mcp-server` command, whose removal is merged upstream
 - **Input**: two MCP tools, `codex` and `codex-reply` — the names the deprecated
   server exposed, so existing client configuration keeps its server and tool
   names. Parameters the old server named differently (`cwd`, `threadId`) are
-  refused with a message naming the new name; nothing is silently ignored.
+  refused with a message naming the new name; nothing is silently ignored. Which
+  parameters the tools offer is chosen by whoever starts the server (see "A small
+  tool surface" below).
 - **Output**: an argv-list subprocess invocation of `codex exec` (or
   `codex exec resume <THREAD_ID>` for `codex-reply`) with `--json` and the prompt
   on stdin. The binary path is configurable via `$CODEX_CMD`.
@@ -47,13 +49,36 @@ choice; **default toward auditability**.
   is hand-written: declaring `jsonschema` directly would install nothing new, but
   it would spend the "direct dependencies are `mcp` only" rule on a job the
   standard library can do.
-- **Faithful CLI mapping**: typed parameters mirror the actual `codex exec` flag
-  names one-to-one (`cd` → `-C/--cd`, `model` → `-m`, `config` → `-c`,
+- **A small tool surface, written for the calling model**: an MCP client sends the
+  tool definitions to its model with every request, and the model uses whatever it
+  is offered. So the definitions say what a parameter means to the caller
+  ("Directory Codex works in"), not which flag it becomes, and by default the tools
+  offer only what a caller decides call by call (`_DEFAULT_PARAMS`: `cd`,
+  `add_dir`, `model`, `reasoning_effort`, `timeout_seconds`, plus the required
+  ones). The parameters that decide what `codex` may do and how it runs (`config`,
+  `sandbox`, `profile`, `ephemeral`, `skip_git_repo_check`, `extra_args`, `env`)
+  belong to whoever starts the server: on its command line, or offered per call
+  through `$CODEX_CLI_MCP_SLIM_PARAMETERS` (`_enabled_params`). `env` and
+  `extra_args` can undo every other setting, `sandbox` reaches
+  `danger-full-access`, and so does `config`: it sets any configuration key,
+  `sandbox_mode` included, and `mcp_servers.<name>.command` names a program codex
+  starts outside its sandbox even when the server fixes `--sandbox read-only`
+  (observed on codex 0.167.0). Keep a new parameter out of `_DEFAULT_PARAMS` unless
+  a caller decides it per call and it cannot widen what codex may do, and keep each
+  description to what the caller needs; the README holds the flag mapping.
+- **Parameters named after flags**: each parameter is named after the `codex exec`
+  flag it sets (`cd` → `-C/--cd`, `model` → `-m`, `config` → `-c`,
   `sandbox` → `--sandbox`, `add_dir` → `--add-dir`, `profile` → `-p`,
   `ephemeral` → `--ephemeral`, `skip_git_repo_check` → `--skip-git-repo-check`,
-  `thread_id` → `resume <THREAD_ID>`). Do **not** soften or rename flags: the
-  parameter surface should make it obvious which CLI flags an invocation actually
-  sets. The old server's `cwd` is not carried over for that reason.
+  `thread_id` → `resume <THREAD_ID>`), so the logged argv reads straight from the
+  call. Do **not** rename one to something friendlier: clients and their hooks are
+  written against these names. The old server's `cwd` is not carried over for that
+  reason. `reasoning_effort` is the one parameter without a flag of its own: it is
+  `-c model_reasoning_effort=<value>`, the one configuration key a caller decides
+  per call, given a parameter so that `config` can stay with the operator.
+  `_validate_args` lets through only a lowercase word, because codex parses the
+  value as TOML, and `_build_argv` puts it after `config` and the server-level
+  flags, so it wins (codex applies repeated `-c` in order).
 - **Prompt over stdin**: `_build_argv` ends every argv with `--json -` and
   `_run_codex` writes the prompt down the child's stdin pipe. The prompt therefore
   never appears in `ps` output and is not bounded by the argv size limit. Do not
@@ -64,15 +89,17 @@ choice; **default toward auditability**.
   from it. Skipping unknown lines is deliberate: a future codex release adding
   event types must not turn every call into an error.
 - **Server-level flags**: everything on the server's own command line is placed
-  right after `codex exec` on every call (`SERVER_ARGS`). This is the one thing
-  the sibling projects (`antigravity-cli-mcp-slim`, `gemini-cli-mcp-slim`) do not
-  have. It exists because `codex` reads the model, the reasoning effort and the
-  working directory from `config.toml` or flags, and a client that wants several
-  fixed configurations (one entry per reasoning effort, say) would otherwise need
-  one `$CODEX_HOME` per entry.
-- **Forward-compatible**: unknown / rare flags flow through
-  `extra_args: string[]` verbatim. The server should not need to be re-released
-  every time the upstream CLI grows a new flag.
+  right after `codex exec` on every call (`SERVER_ARGS`). It exists because
+  `codex` reads the model, the reasoning effort and the working directory from
+  `config.toml` or flags, and a client that wants several fixed configurations
+  (one entry per reasoning effort, say) would otherwise need one `$CODEX_HOME` per
+  entry. It is also where the operator puts what the tools no longer offer by
+  default. `antigravity-cli-mcp-slim` has the same, placed after agy's per-call
+  flags instead, because agy keeps the last value of a repeated flag.
+- **Forward-compatible**: unknown / rare flags go on the server's command line, or
+  flow through `extra_args: string[]` verbatim when the operator offers it. The
+  server should not need to be re-released every time the upstream CLI grows a new
+  flag.
 - **Transparent**: every subprocess invocation logs its full argv to stderr
   (`logger.info("exec %s ...")`). The prompt is logged by length only.
 - **No shell**: always use `asyncio.create_subprocess_exec` with an argv list.
@@ -131,12 +158,16 @@ the version would be live on PyPI with no way to release it short of a version b
 
 ### Unknown parameters are refused, not ignored
 
-`_validate_args` rejects any key the tool's schema does not list, and names the
-new name for the ones the deprecated server used (`cwd` → `cd`, `threadId` /
-`conversationId` → `thread_id`). A silently dropped `cwd` would run the call in
-the server's own directory, and a dropped `threadId` would start a new thread,
-both without a word. The template this project was copied from ignores unknown
-keys; the difference is deliberate.
+`_validate_args` rejects any key the tool does not offer (`_offered_params`), and
+says why: the parameter is not enabled (naming `$CODEX_CLI_MCP_SLIM_PARAMETERS`),
+the server's command line fixes it (naming the flag), or the tool does not take it
+at all, with the new name for the ones the deprecated server used (`cwd` → `cd`,
+`threadId` / `conversationId` → `thread_id`). A silently dropped `cwd` would run
+the call in the server's own directory, a dropped `threadId` would start a new
+thread, and a dropped `sandbox` would run under another mode, all without a word.
+The template this project was copied from ignores unknown keys; the difference is
+deliberate. The listing and the check both read `_offered_params`, so what a tool
+lists is exactly what it accepts.
 
 ### The low-level `Server` advertises the schema and never applies it
 
@@ -165,8 +196,8 @@ inside `turn.failed`; `_parse_events` dedupes them.
 `codex exec resume <THREAD_ID>` has to sit before the per-call flags, and it
 does not accept `-C`, `--sandbox`, `--add-dir` or `-p`. `_build_argv` places it
 right after the server-level flags, and the unknown-key check refuses those four
-parameters on `codex-reply` by name (they are absent from `_REPLY_PROPS`), where
-codex's own error would only name the flag. Server-level flags stay in front of
+parameters on `codex-reply` by name (they are absent from its `_TOOL_PARAMS`),
+where codex's own error would only name the flag. Server-level flags stay in front of
 `resume` on purpose: codex parses them as `exec` options there, so a server
 pinned to a working directory keeps it for replies. A resumed turn takes its
 working directory and sandbox from the current configuration, not from the
@@ -184,22 +215,22 @@ regression test is in `tests/test_basic.py`.
 `codex` exits 2 on a second `-C`, `-m`, `--sandbox`, `-p`, `--ephemeral` or
 `--skip-git-repo-check` ("cannot be used multiple times"), whatever mix of
 spellings carries them. `-c` and `--add-dir` repeat (for `-c` the last one
-wins). On a `codex` call, `_build_argv` therefore leaves out a per-call parameter
-whose flag the server-level flags already carry (`_SINGLE_USE_FLAGS`,
-`_params_set_by`): the server-level value wins because whoever started the
-server fixed it. `_params_set_by` reads the token after each option in
-`_VALUE_FLAGS` as that option's value and stops at `--`, so the `-m` in `-c -m`
-is not taken for the model flag. `main` parses the server's command line once
-(`_set_server_args`), and `_build_argv`, `_invoke` and `on_list_tools` all read
-that result (`_SERVER_SET`). Dropping a parameter silently would hide that the
-call ran with a value other than it asked for. `_invoke` therefore names each
-dropped parameter with the server-level value used instead, after the `[codex]`
-line and in `structuredContent.ignoredParameters`, and `on_list_tools` writes
-that value into the parameter's description in the `codex` schema.
-`codex-reply` keeps such parameters, because after `resume` they are the
-subcommand's own flags and codex accepts the repeat there.
-`extra_args` is never inspected, so a repeat through it still gets codex's own
-error. Regression tests are in `tests/test_basic.py`.
+wins). When the server-level flags already carry one of the single-use flags
+(`_SINGLE_USE_FLAGS`, `_params_set_by`), neither tool offers the matching
+parameter, and a call that passes it is refused with the flag as the server's
+command line spells it: whoever started the server fixed that value. Earlier
+releases listed such a parameter, dropped it from argv and reported the drop in
+the result; a parameter that is listed but never takes effect costs the caller
+tokens and a wrong belief, so it is not offered at all. `codex-reply` follows the
+same rule although codex would accept a repeat after `resume`: the server-level
+flags sit before `resume` and codex parses them as `exec` options, so the fixed
+value is the one the operator chose for every call. `_params_set_by` reads the
+token after each option in `_VALUE_FLAGS` as that option's value and stops at
+`--`, so the `-m` in `-c -m` is not taken for the model flag. `main` parses the
+server's command line once (`_set_server_args`), and the listing and the check
+both read that result (`_SERVER_SET`). `extra_args` is never inspected, so a
+repeat through it still gets codex's own error. Regression tests are in
+`tests/test_offered_parameters.py`.
 
 ### `readOnlyHint` is opt-in, and covers every tool when on
 
@@ -209,6 +240,7 @@ server flag because everything on the server's command line goes to `codex exec`
 verbatim (see "Server-level flags"); a flag of this server's own would be an exception
 to that on top of `--help` and `--version`, and the environment variables are where
 `$CODEX_CLI_MCP_SLIM_TIMEOUT` and `$CODEX_CLI_MCP_SLIM_LOG_LEVEL` already sit.
+`$CODEX_CLI_MCP_SLIM_PARAMETERS` is a variable for the same reason.
 
 It is off by default because the declaration is stronger than the behaviour: MCP defines
 it as "does not modify its environment", and `codex` writes inside its sandbox. Claude

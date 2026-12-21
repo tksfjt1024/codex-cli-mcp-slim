@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0]
+
+The tool definitions are rewritten for the model that calls the tools, and the
+parameters that decide what `codex` may do are no longer offered unless the person
+who starts the server enables them. An MCP client sends the definitions to its
+model with every request: in the default configuration, `codex` goes from 2,625 to
+1,119 characters of JSON and `codex-reply` from 2,082 to 891 (measured with the
+server started in `/tmp`; the `cd` description now names that directory).
+
+### Changed (breaking)
+- By default the tools offer only what a calling model decides call by call:
+  `codex` takes `prompt`, `cd`, `add_dir`, `model`, `reasoning_effort` (new, below)
+  and `timeout_seconds`, and `codex-reply` takes `thread_id`, `prompt`, `model`,
+  `reasoning_effort` and `timeout_seconds`. `config`, `sandbox`, `profile`,
+  `ephemeral`, `skip_git_repo_check`, `extra_args` and `env` are no longer listed,
+  and a call that passes one is refused (``input validation: `config` is not offered
+  by this server ($CODEX_CLI_MCP_SLIM_PARAMETERS can enable it)``) instead of run.
+  To keep them, put the flags on the server's command line, or set
+  `CODEX_CLI_MCP_SLIM_PARAMETERS` (below). `env` and `extra_args` can undo every
+  other setting, `sandbox` reaches `danger-full-access`, and so does `config`: it
+  sets any configuration key, and on codex 0.167.0 a call's
+  `config: ["sandbox_mode=\"danger-full-access\""]` lifted the sandbox, while an
+  `mcp_servers.<name>.command` entry ran a program outside the sandbox even under a
+  server-level `--sandbox read-only`. A configuration that did not choose to hand
+  these to the model no longer does. A caller that passed
+  `config: ["model_reasoning_effort=high"]` passes `reasoning_effort: "high"`.
+- A parameter whose flag the server's own command line already sets (`cd` under
+  `-C`, `model` under `-m`, and so on) is no longer listed, on either tool, and a
+  call that passes it is refused with the flag
+  (``input validation: `cd` is fixed by this server's command line (-C /srv)``).
+  0.1.1 to 0.1.3 listed such a parameter on `codex`, left it out of the command and
+  reported it in the result text and in `structuredContent.ignoredParameters`;
+  that key is gone. On `codex-reply` such a parameter used to be passed after
+  `resume`, where it overrode the server-level value.
+- The tool and parameter descriptions say what a parameter means to the caller
+  ("Directory Codex works in") rather than which flag it becomes ("Pass -C <DIR>").
+  Tool names, parameter names, the result text and `structuredContent.threadId`
+  are unchanged. The README keeps the parameter-to-flag table.
+
+### Added
+- `reasoning_effort` on both tools: a lowercase word such as `high`, passed as
+  `-c model_reasoning_effort=<value>` after any server-level `-c` and any `config`
+  entry, so it wins. It is the one configuration key a caller decides per call, and
+  it cannot set any other key.
+- `CODEX_CLI_MCP_SLIM_PARAMETERS`: a comma-separated list of the optional parameters
+  the tools offer. It replaces the default set, so it can narrow it
+  (`model,reasoning_effort`) or widen it
+  (`cd,add_dir,model,reasoning_effort,timeout_seconds,config`).
+  The required parameters are always offered. A name no tool takes makes the
+  server exit at startup. The server logs what each tool offers to stderr at
+  startup.
+
 ## [0.1.3]
 
 ### Added
@@ -75,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `codex exec` invocation, so one MCP-client entry can pin a reasoning effort, a
   working directory or a model for all of its calls.
 
-[Unreleased]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tksfjt1024/codex-cli-mcp-slim/compare/v0.1.0...v0.1.1
